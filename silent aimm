@@ -1,0 +1,702 @@
+--[[
+    Da Hood Silent Aim + ESP
+    Q to lock nearest player to cursor (white dot on their head)
+    Q again to unlock
+    Hooks Mouse.Hit/Target via __index so gun script aims naturally
+    No remote spoofing — bypasses the encrypted Args anti-cheat
+    Player ESP with names + health bars
+    FOV slider in UI
+]]
+
+---------------------------------------------------------------------
+-- services
+---------------------------------------------------------------------
+local Players       = game:GetService("Players")
+local CoreGui       = game:GetService("CoreGui")
+local UIS           = game:GetService("UserInputService")
+local RunService    = game:GetService("RunService")
+local Camera        = workspace.CurrentCamera
+local lp            = Players.LocalPlayer
+local mouse         = lp:GetMouse()
+
+---------------------------------------------------------------------
+-- config
+---------------------------------------------------------------------
+local LOCK_KEY      = Enum.KeyCode.Q
+local MAX_LOCK_DIST = 500        -- max studs to lock onto someone
+local FOV_RADIUS    = 250        -- screen-space FOV circle radius (pixels)
+local SHOW_FOV      = true       -- draw FOV circle on screen
+local SHOW_ESP      = true       -- player ESP
+local AIM_PART      = "HumanoidRootPart"  -- what to aim at
+
+---------------------------------------------------------------------
+-- state
+---------------------------------------------------------------------
+local locked_player = nil        -- Player object we're locked onto
+local silent_active = true       -- master toggle
+local esp_dot       = nil        -- BillboardGui on locked target
+local esp_objects   = {}         -- table of ESP drawings per player
+
+---------------------------------------------------------------------
+-- nuke old gui
+---------------------------------------------------------------------
+if CoreGui:FindFirstChild("SilentAimGui") then
+    CoreGui:FindFirstChild("SilentAimGui"):Destroy()
+end
+
+---------------------------------------------------------------------
+-- gui
+---------------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "SilentAimGui"
+gui.ResetOnSpawn = false
+if syn and syn.protect_gui then
+    syn.protect_gui(gui)
+end
+gui.Parent = CoreGui
+
+-- main frame
+local frame = Instance.new("Frame", gui)
+frame.Size = UDim2.new(0, 220, 0, 210)
+frame.Position = UDim2.new(0, 10, 0.5, -105)
+frame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Draggable = true
+
+local corner = Instance.new("UICorner", frame)
+corner.CornerRadius = UDim.new(0, 8)
+
+-- title
+local title = Instance.new("TextLabel", frame)
+title.Size = UDim2.new(1, 0, 0, 28)
+title.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
+title.BorderSizePixel = 0
+title.Text = "  Silent Aim + ESP"
+title.TextColor3 = Color3.fromRGB(180, 140, 255)
+title.TextSize = 13
+title.Font = Enum.Font.GothamBold
+title.TextXAlignment = Enum.TextXAlignment.Left
+Instance.new("UICorner", title).CornerRadius = UDim.new(0, 8)
+
+-- minimize
+local minBtn = Instance.new("TextButton", frame)
+minBtn.Size = UDim2.new(0, 28, 0, 28)
+minBtn.Position = UDim2.new(1, -28, 0, 0)
+minBtn.BackgroundTransparency = 1
+minBtn.Text = "—"
+minBtn.TextColor3 = Color3.fromRGB(200, 200, 200)
+minBtn.TextSize = 14
+minBtn.Font = Enum.Font.GothamBold
+minBtn.ZIndex = 5
+
+local minimized = false
+local FRAME_OPEN_SIZE = UDim2.new(0, 220, 0, 210)
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    for _, c in ipairs(frame:GetChildren()) do
+        if c ~= title and c ~= minBtn and c:IsA("GuiObject") then
+            c.Visible = not minimized
+        end
+    end
+    frame.Size = minimized and UDim2.new(0, 220, 0, 28) or FRAME_OPEN_SIZE
+    minBtn.Text = minimized and "+" or "—"
+end)
+
+-- status label
+local statusLabel = Instance.new("TextLabel", frame)
+statusLabel.Size = UDim2.new(1, -10, 0, 20)
+statusLabel.Position = UDim2.new(0, 5, 0, 32)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Target: None"
+statusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+statusLabel.TextSize = 12
+statusLabel.Font = Enum.Font.GothamBold
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+-- toggle helper
+local function make_toggle(label_text, y, default, callback)
+    local bg = Instance.new("Frame", frame)
+    bg.Size = UDim2.new(1, -10, 0, 24)
+    bg.Position = UDim2.new(0, 5, 0, y)
+    bg.BackgroundTransparency = 1
+
+    local lbl = Instance.new("TextLabel", bg)
+    lbl.Size = UDim2.new(1, -40, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label_text
+    lbl.TextColor3 = Color3.fromRGB(200, 200, 210)
+    lbl.TextSize = 12
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+    local btn = Instance.new("TextButton", bg)
+    btn.Size = UDim2.new(0, 36, 0, 18)
+    btn.Position = UDim2.new(1, -36, 0.5, -9)
+    btn.BackgroundColor3 = default and Color3.fromRGB(80, 200, 80) or Color3.fromRGB(80, 30, 30)
+    btn.BorderSizePixel = 0
+    btn.Text = default and "ON" or "OFF"
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.TextSize = 10
+    btn.Font = Enum.Font.GothamBold
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    local state = default
+    btn.MouseButton1Click:Connect(function()
+        state = not state
+        btn.Text = state and "ON" or "OFF"
+        btn.BackgroundColor3 = state and Color3.fromRGB(80, 200, 80) or Color3.fromRGB(80, 30, 30)
+        callback(state)
+    end)
+    return bg
+end
+
+make_toggle("Silent Aim", 56, true, function(v)
+    silent_active = v
+    if not v and locked_player then
+        locked_player = nil
+        if esp_dot then esp_dot:Destroy() esp_dot = nil end
+        statusLabel.Text = "Target: None"
+        statusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+    end
+end)
+
+make_toggle("Show FOV", 82, true, function(v)
+    SHOW_FOV = v
+end)
+
+make_toggle("ESP", 108, true, function(v)
+    SHOW_ESP = v
+    -- hide all existing esp when toggled off
+    if not v then
+        for _, data in pairs(esp_objects) do
+            if data.billboard then data.billboard:Destroy() end
+            if data.box then
+                for _, l in ipairs(data.box) do l:Remove() end
+            end
+        end
+        table.clear(esp_objects)
+        if tracer_line then tracer_line.Visible = false end
+    end
+end)
+
+---------------------------------------------------------------------
+-- FOV slider
+---------------------------------------------------------------------
+local sliderBg = Instance.new("Frame", frame)
+sliderBg.Size = UDim2.new(1, -10, 0, 30)
+sliderBg.Position = UDim2.new(0, 5, 0, 134)
+sliderBg.BackgroundTransparency = 1
+
+local sliderLabel = Instance.new("TextLabel", sliderBg)
+sliderLabel.Size = UDim2.new(0.5, 0, 0, 14)
+sliderLabel.BackgroundTransparency = 1
+sliderLabel.Text = "FOV: " .. FOV_RADIUS
+sliderLabel.TextColor3 = Color3.fromRGB(200, 200, 210)
+sliderLabel.TextSize = 11
+sliderLabel.Font = Enum.Font.Gotham
+sliderLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+local sliderTrack = Instance.new("Frame", sliderBg)
+sliderTrack.Size = UDim2.new(1, 0, 0, 6)
+sliderTrack.Position = UDim2.new(0, 0, 0, 18)
+sliderTrack.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+sliderTrack.BorderSizePixel = 0
+Instance.new("UICorner", sliderTrack).CornerRadius = UDim.new(0, 3)
+
+local sliderFill = Instance.new("Frame", sliderTrack)
+sliderFill.Size = UDim2.new(FOV_RADIUS / 500, 0, 1, 0)
+sliderFill.BackgroundColor3 = Color3.fromRGB(180, 140, 255)
+sliderFill.BorderSizePixel = 0
+Instance.new("UICorner", sliderFill).CornerRadius = UDim.new(0, 3)
+
+local sliderKnob = Instance.new("Frame", sliderTrack)
+sliderKnob.Size = UDim2.new(0, 12, 0, 12)
+sliderKnob.Position = UDim2.new(FOV_RADIUS / 500, -6, 0.5, -6)
+sliderKnob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+sliderKnob.BorderSizePixel = 0
+Instance.new("UICorner", sliderKnob).CornerRadius = UDim.new(1, 0)
+
+local sliding = false
+sliderTrack.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        sliding = true
+    end
+end)
+
+UIS.InputChanged:Connect(function(input)
+    if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local abs = sliderTrack.AbsolutePosition
+        local size = sliderTrack.AbsoluteSize
+        local rel = math.clamp((input.Position.X - abs.X) / size.X, 0, 1)
+        FOV_RADIUS = math.floor(rel * 500)
+        if FOV_RADIUS < 20 then FOV_RADIUS = 20 end
+        sliderFill.Size = UDim2.new(rel, 0, 1, 0)
+        sliderKnob.Position = UDim2.new(rel, -6, 0.5, -6)
+        sliderLabel.Text = "FOV: " .. FOV_RADIUS
+        if fovCircle then fovCircle.Radius = FOV_RADIUS end
+    end
+end)
+
+UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        sliding = false
+    end
+end)
+
+-- also allow clicking on track to jump
+sliderTrack.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        local abs = sliderTrack.AbsolutePosition
+        local size = sliderTrack.AbsoluteSize
+        local rel = math.clamp((input.Position.X - abs.X) / size.X, 0, 1)
+        FOV_RADIUS = math.floor(rel * 500)
+        if FOV_RADIUS < 20 then FOV_RADIUS = 20 end
+        sliderFill.Size = UDim2.new(rel, 0, 1, 0)
+        sliderKnob.Position = UDim2.new(rel, -6, 0.5, -6)
+        sliderLabel.Text = "FOV: " .. FOV_RADIUS
+        if fovCircle then fovCircle.Radius = FOV_RADIUS end
+    end
+end)
+
+-- keybind hint
+local hint = Instance.new("TextLabel", frame)
+hint.Size = UDim2.new(1, -10, 0, 16)
+hint.Position = UDim2.new(0, 5, 0, 170)
+hint.BackgroundTransparency = 1
+hint.Text = "Press Q to lock/unlock"
+hint.TextColor3 = Color3.fromRGB(120, 120, 130)
+hint.TextSize = 10
+hint.Font = Enum.Font.Gotham
+hint.TextXAlignment = Enum.TextXAlignment.Left
+
+---------------------------------------------------------------------
+-- FOV circle (Drawing API)
+---------------------------------------------------------------------
+local fovCircle = Drawing and Drawing.new("Circle")
+if fovCircle then
+    fovCircle.Color = Color3.fromRGB(180, 140, 255)
+    fovCircle.Thickness = 1.5
+    fovCircle.NumSides = 60
+    fovCircle.Radius = FOV_RADIUS
+    fovCircle.Filled = false
+    fovCircle.Visible = SHOW_FOV
+    fovCircle.Transparency = 0.6
+end
+
+RunService.RenderStepped:Connect(function()
+    if fovCircle then
+        fovCircle.Position = Vector2.new(mouse.X, mouse.Y)
+        fovCircle.Visible = SHOW_FOV and silent_active
+        fovCircle.Radius = FOV_RADIUS
+    end
+end)
+
+---------------------------------------------------------------------
+-- white dot on locked target
+---------------------------------------------------------------------
+local function create_dot(character)
+    if esp_dot then esp_dot:Destroy() end
+
+    local head = character:FindFirstChild("Head")
+    if not head then return end
+
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "SilentAimDot"
+    bb.Adornee = head
+    bb.Size = UDim2.new(0, 10, 0, 10)
+    bb.StudsOffset = Vector3.new(0, 2.5, 0)
+    bb.AlwaysOnTop = true
+
+    local dot = Instance.new("Frame", bb)
+    dot.Size = UDim2.new(1, 0, 1, 0)
+    dot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)  -- white dot
+    dot.BorderSizePixel = 0
+    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+
+    bb.Parent = CoreGui
+    esp_dot = bb
+end
+
+local function remove_dot()
+    if esp_dot then
+        esp_dot:Destroy()
+        esp_dot = nil
+    end
+end
+
+---------------------------------------------------------------------
+-- player ESP — box + name + health bar + distance
+-- uses Drawing API for box lines, BillboardGui for name/hp
+---------------------------------------------------------------------
+local tracer_line = Drawing and Drawing.new("Line")
+if tracer_line then
+    tracer_line.Color = Color3.fromRGB(255, 255, 255)
+    tracer_line.Thickness = 1.5
+    tracer_line.Visible = false
+    tracer_line.Transparency = 0.7
+end
+
+local function make_box_lines(color)
+    local lines = {}
+    if not Drawing then return lines end
+    for i = 1, 4 do
+        local l = Drawing.new("Line")
+        l.Color = color
+        l.Thickness = 1.2
+        l.Visible = false
+        l.Transparency = 0.8
+        lines[i] = l
+    end
+    return lines
+end
+
+local function create_esp(player)
+    if player == lp then return end
+    if esp_objects[player] then return end
+
+    local char = player.Character
+    if not char then return end
+    local head = char:FindFirstChild("Head")
+    if not head then return end
+
+    -- billboard for name + hp
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "ESP_" .. player.Name
+    bb.Adornee = head
+    bb.Size = UDim2.new(0, 120, 0, 36)
+    bb.StudsOffset = Vector3.new(0, 3.5, 0)
+    bb.AlwaysOnTop = true
+
+    local nameLabel = Instance.new("TextLabel", bb)
+    nameLabel.Size = UDim2.new(1, 0, 0, 16)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.Text = player.Name
+    nameLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    nameLabel.TextStrokeTransparency = 0.3
+    nameLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    nameLabel.TextSize = 12
+    nameLabel.Font = Enum.Font.GothamBold
+
+    local hpBg = Instance.new("Frame", bb)
+    hpBg.Size = UDim2.new(0.8, 0, 0, 5)
+    hpBg.Position = UDim2.new(0.1, 0, 0, 18)
+    hpBg.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    hpBg.BorderSizePixel = 0
+    Instance.new("UICorner", hpBg).CornerRadius = UDim.new(0, 2)
+
+    local hpFill = Instance.new("Frame", hpBg)
+    hpFill.Size = UDim2.new(1, 0, 1, 0)
+    hpFill.BackgroundColor3 = Color3.fromRGB(80, 255, 80)
+    hpFill.BorderSizePixel = 0
+    Instance.new("UICorner", hpFill).CornerRadius = UDim.new(0, 2)
+
+    local distLabel = Instance.new("TextLabel", bb)
+    distLabel.Size = UDim2.new(1, 0, 0, 14)
+    distLabel.Position = UDim2.new(0, 0, 0, 24)
+    distLabel.BackgroundTransparency = 1
+    distLabel.Text = "0m"
+    distLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+    distLabel.TextStrokeTransparency = 0.5
+    distLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    distLabel.TextSize = 10
+    distLabel.Font = Enum.Font.Gotham
+
+    bb.Parent = CoreGui
+
+    -- Drawing box lines (4 lines making a rectangle)
+    local box = make_box_lines(Color3.fromRGB(180, 140, 255))
+
+    esp_objects[player] = {
+        billboard = bb,
+        hpFill = hpFill,
+        distLabel = distLabel,
+        box = box,
+    }
+end
+
+local function remove_esp(player)
+    local data = esp_objects[player]
+    if data then
+        if data.billboard then data.billboard:Destroy() end
+        if data.box then
+            for _, l in ipairs(data.box) do
+                l:Remove()
+            end
+        end
+        esp_objects[player] = nil
+    end
+end
+
+local function update_all_esp()
+    if not SHOW_ESP then
+        -- hide tracer too
+        if tracer_line then tracer_line.Visible = false end
+        return
+    end
+
+    local my_char = lp.Character
+    local my_root = my_char and my_char:FindFirstChild("HumanoidRootPart")
+    local viewport = Camera.ViewportSize
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == lp then continue end
+
+        local char = player.Character
+        if not char then
+            remove_esp(player)
+            continue
+        end
+
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        local head = char:FindFirstChild("Head")
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if not hrp or not head or not hum or hum.Health <= 0 then
+            remove_esp(player)
+            continue
+        end
+
+        if not esp_objects[player] then
+            create_esp(player)
+        end
+
+        local data = esp_objects[player]
+        if not data then continue end
+
+        -- update adornee
+        if data.billboard.Adornee ~= head then
+            data.billboard.Adornee = head
+        end
+
+        -- health bar
+        local ratio = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+        data.hpFill.Size = UDim2.new(ratio, 0, 1, 0)
+        if ratio > 0.5 then
+            data.hpFill.BackgroundColor3 = Color3.fromRGB(
+                math.floor((1 - ratio) * 2 * 255), 255, 80
+            )
+        else
+            data.hpFill.BackgroundColor3 = Color3.fromRGB(
+                255, math.floor(ratio * 2 * 255), 80
+            )
+        end
+
+        -- distance
+        if my_root then
+            local dist = math.floor((my_root.Position - hrp.Position).Magnitude)
+            data.distLabel.Text = dist .. "m"
+        end
+
+        -- 2D bounding box from 3D character
+        -- top of head (+1.5 above head) and bottom of feet (-3 below root)
+        local top3d = head.Position + Vector3.new(0, 1.5, 0)
+        local bot3d = hrp.Position - Vector3.new(0, 3, 0)
+
+        local topScreen, topVis = Camera:WorldToViewportPoint(top3d)
+        local botScreen, botVis = Camera:WorldToViewportPoint(bot3d)
+
+        if topVis and botVis and #data.box == 4 then
+            local height = math.abs(botScreen.Y - topScreen.Y)
+            local width = height * 0.55 -- aspect ratio for humanoid
+            local cx = (topScreen.X + botScreen.X) / 2
+
+            local x1 = cx - width / 2
+            local x2 = cx + width / 2
+            local y1 = topScreen.Y
+            local y2 = botScreen.Y
+
+            -- top line
+            data.box[1].From = Vector2.new(x1, y1)
+            data.box[1].To = Vector2.new(x2, y1)
+            data.box[1].Visible = true
+            -- bottom line
+            data.box[2].From = Vector2.new(x1, y2)
+            data.box[2].To = Vector2.new(x2, y2)
+            data.box[2].Visible = true
+            -- left line
+            data.box[3].From = Vector2.new(x1, y1)
+            data.box[3].To = Vector2.new(x1, y2)
+            data.box[3].Visible = true
+            -- right line
+            data.box[4].From = Vector2.new(x2, y1)
+            data.box[4].To = Vector2.new(x2, y2)
+            data.box[4].Visible = true
+        else
+            for _, l in ipairs(data.box) do
+                l.Visible = false
+            end
+        end
+    end
+
+    -- tracer to locked target
+    if tracer_line then
+        if locked_player and locked_player.Character then
+            local tpart = locked_player.Character:FindFirstChild(AIM_PART)
+            if tpart then
+                local sp, vis = Camera:WorldToViewportPoint(tpart.Position)
+                if vis then
+                    tracer_line.From = Vector2.new(viewport.X / 2, viewport.Y)
+                    tracer_line.To = Vector2.new(sp.X, sp.Y)
+                    tracer_line.Visible = true
+                else
+                    tracer_line.Visible = false
+                end
+            else
+                tracer_line.Visible = false
+            end
+        else
+            tracer_line.Visible = false
+        end
+    end
+end
+
+-- clean up ESP when player leaves
+Players.PlayerRemoving:Connect(function(player)
+    remove_esp(player)
+end)
+
+---------------------------------------------------------------------
+-- find closest player to cursor within FOV
+---------------------------------------------------------------------
+local function get_closest_player()
+    local closest = nil
+    local closest_dist = FOV_RADIUS
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= lp and player.Character then
+            local char = player.Character
+            local part = char:FindFirstChild(AIM_PART)
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if part and hum and hum.Health > 0 then
+                local screen_pos, on_screen = Camera:WorldToViewportPoint(part.Position)
+                if on_screen then
+                    local dist = (Vector2.new(screen_pos.X, screen_pos.Y) - Vector2.new(mouse.X, mouse.Y)).Magnitude
+                    if dist < closest_dist then
+                        closest_dist = dist
+                        closest = player
+                    end
+                end
+            end
+        end
+    end
+    return closest
+end
+
+---------------------------------------------------------------------
+-- Q to lock / unlock
+---------------------------------------------------------------------
+UIS.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == LOCK_KEY and silent_active then
+        if locked_player then
+            -- unlock
+            locked_player = nil
+            remove_dot()
+            statusLabel.Text = "Target: None"
+            statusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+        else
+            -- lock
+            local target = get_closest_player()
+            if target then
+                locked_player = target
+                statusLabel.Text = "Target: " .. target.Name
+                statusLabel.TextColor3 = Color3.fromRGB(80, 255, 80)
+                if target.Character then
+                    create_dot(target.Character)
+                end
+            end
+        end
+    end
+end)
+
+-- keep dot alive on respawn, unlock if target leaves
+RunService.Heartbeat:Connect(function()
+    -- update ESP every frame
+    update_all_esp()
+
+    if locked_player then
+        -- only unlock if player left the game entirely
+        if not locked_player.Parent then
+            locked_player = nil
+            remove_dot()
+            statusLabel.Text = "Target: None"
+            statusLabel.TextColor3 = Color3.fromRGB(255, 100, 100)
+            return
+        end
+        -- refresh dot if character changed
+        if esp_dot and (not esp_dot.Adornee or not esp_dot.Adornee.Parent) then
+            create_dot(locked_player.Character)
+        end
+    end
+end)
+
+---------------------------------------------------------------------
+-- silent aim — hook __index on mouse (Hit, Target only)
+-- gun script reads mouse.Hit to aim → we redirect it to target
+-- X and Y stay real so camera + FOV circle work fine
+---------------------------------------------------------------------
+local mt = getrawmetatable(game)
+local old_index = mt.__index
+
+if setreadonly then setreadonly(mt, false)
+elseif make_writeable then make_writeable(mt) end
+
+mt.__index = function(self, key)
+    if not silent_active or not locked_player then
+        return old_index(self, key)
+    end
+
+    -- only intercept Hit and Target reads on the mouse object
+    if self == mouse and (key == "Hit" or key == "Target") then
+        local char = locked_player.Character
+        if char then
+            local target_part = char:FindFirstChild(AIM_PART)
+            if target_part then
+                if key == "Hit" then
+                    return CFrame.new(target_part.Position)
+                elseif key == "Target" then
+                    -- return the hitbox part if it exists, otherwise the aim part
+                    local hrp = char:FindFirstChild("HumanoidRootPart")
+                    if hrp then
+                        local att = hrp:FindFirstChild("RootAttachment")
+                        if att then
+                            local hb = att:FindFirstChild("Hitbox")
+                            if hb then return hb end
+                        end
+                    end
+                    return target_part
+                end
+            end
+        end
+    end
+
+    return old_index(self, key)
+end
+
+if setreadonly then setreadonly(mt, true) end
+
+---------------------------------------------------------------------
+-- cleanup on gui destroy
+---------------------------------------------------------------------
+gui.Destroying:Connect(function()
+    if fovCircle then fovCircle:Remove() end
+    if tracer_line then tracer_line:Remove() end
+    -- clean up all ESP
+    for _, data in pairs(esp_objects) do
+        if data.billboard then data.billboard:Destroy() end
+        if data.box then
+            for _, l in ipairs(data.box) do l:Remove() end
+        end
+    end
+    table.clear(esp_objects)
+    if esp_dot then esp_dot:Destroy() esp_dot = nil end
+    -- restore __index
+    pcall(function()
+        local mt2 = getrawmetatable(game)
+        if setreadonly then setreadonly(mt2, false) end
+        mt2.__index = old_index
+        if setreadonly then setreadonly(mt2, true) end
+    end)
+end)
+
+print("[Silent Aim + ESP] loaded~ press Q to lock uwu")
