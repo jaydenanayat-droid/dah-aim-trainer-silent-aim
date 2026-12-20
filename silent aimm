@@ -218,6 +218,11 @@ sliderKnob.BorderSizePixel = 0
 Instance.new("UICorner", sliderKnob).CornerRadius = UDim.new(1, 0)
 
 local sliding = false
+
+-- stop slider clicks from dragging the whole frame
+sliderBg.Active = true
+sliderTrack.Active = true
+
 sliderTrack.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
         sliding = true
@@ -271,7 +276,7 @@ hint.Font = Enum.Font.Gotham
 hint.TextXAlignment = Enum.TextXAlignment.Left
 
 ---------------------------------------------------------------------
--- FOV circle (Drawing API)
+-- FOV circle + crosshair (Drawing API)
 ---------------------------------------------------------------------
 local fovCircle = Drawing and Drawing.new("Circle")
 if fovCircle then
@@ -284,11 +289,47 @@ if fovCircle then
     fovCircle.Transparency = 0.6
 end
 
+-- crosshair lines (small + in center of FOV)
+local CROSS_SIZE = 8
+local cross_lines = {}
+if Drawing then
+    for i = 1, 4 do
+        local l = Drawing.new("Line")
+        l.Color = Color3.fromRGB(255, 255, 255)
+        l.Thickness = 1.5
+        l.Visible = SHOW_FOV
+        l.Transparency = 0.9
+        cross_lines[i] = l
+    end
+end
+
 RunService.RenderStepped:Connect(function()
+    local mx, my = mouse.X, mouse.Y
     if fovCircle then
-        fovCircle.Position = Vector2.new(mouse.X, mouse.Y)
+        fovCircle.Position = Vector2.new(mx, my)
         fovCircle.Visible = SHOW_FOV and silent_active
         fovCircle.Radius = FOV_RADIUS
+    end
+    -- crosshair: 4 lines making a + with a small gap centered on mouse
+    if #cross_lines == 4 then
+        local vis = SHOW_FOV and silent_active
+        local gap = 3
+        -- top
+        cross_lines[1].From = Vector2.new(mx, my - CROSS_SIZE)
+        cross_lines[1].To = Vector2.new(mx, my - gap)
+        cross_lines[1].Visible = vis
+        -- bottom
+        cross_lines[2].From = Vector2.new(mx, my + gap)
+        cross_lines[2].To = Vector2.new(mx, my + CROSS_SIZE)
+        cross_lines[2].Visible = vis
+        -- left
+        cross_lines[3].From = Vector2.new(mx - CROSS_SIZE, my)
+        cross_lines[3].To = Vector2.new(mx - gap, my)
+        cross_lines[3].Visible = vis
+        -- right
+        cross_lines[4].From = Vector2.new(mx + gap, my)
+        cross_lines[4].To = Vector2.new(mx + CROSS_SIZE, my)
+        cross_lines[4].Visible = vis
     end
 end)
 
@@ -535,7 +576,7 @@ local function update_all_esp()
             if tpart then
                 local sp, vis = Camera:WorldToViewportPoint(tpart.Position)
                 if vis then
-                    tracer_line.From = Vector2.new(viewport.X / 2, viewport.Y)
+                    tracer_line.From = Vector2.new(mouse.X, mouse.Y)
                     tracer_line.To = Vector2.new(sp.X, sp.Y)
                     tracer_line.Visible = true
                 else
@@ -681,6 +722,7 @@ if setreadonly then setreadonly(mt, true) end
 gui.Destroying:Connect(function()
     if fovCircle then fovCircle:Remove() end
     if tracer_line then tracer_line:Remove() end
+    for _, l in ipairs(cross_lines) do l:Remove() end
     -- clean up all ESP
     for _, data in pairs(esp_objects) do
         if data.billboard then data.billboard:Destroy() end
